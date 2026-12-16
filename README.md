@@ -1,6 +1,31 @@
 # Music Streaming App
 
-A client/server audio streaming app in Python, built in 2024 for a university Distributed Systems assignment and later reworked with DeepSeek, which added a web player.
+A client/server audio streaming app in Python, built in 2024 for a university Distributed Systems assignment. I'm turning the repo into a case study or a blog post if you will for how far llms have come.
+
+
+Today i decided to test DeepSeek V4.1 Flash 1214 by giving it this app with a simple prompt. 
+
+
+"Improve this old university assignment, make it look like Spotify", because after we all submitted the assignment our professor told us
+
+
+"For whoever didn't catch it, in the assignment spec I implied that you need to create a Spotify clone. If your app worked you got a passing grade, if you created a front-end you get 65%, if that front-end was polished you get an 80%, to get 100% you had to match Spotify visually."
+
+
+I was given this assignment in late 2023, it took me about 140 hours to complete, with over 20 hours spent on fixing a single bug.
+
+
+I had the help of ChatGPT, it mostly answered my questions and helped me with debugging.
+
+
+The model ChatGPT gave its free users then was GPT 3.5. It had no reasoning and speculations place the parameters around 20b.
+
+
+DSV4.1 Flash 1214 on the other hand, scores 52 on Artifical Analysis Intelligence Index and has 763B parameters.
+
+
+The most amazing part for me is that DeepSeek's work would have gotten me a 100% mark in 2024, for 0.08$.
+
 
 **[Read the before and after case study](docs/CASE_STUDY.md)**
 
