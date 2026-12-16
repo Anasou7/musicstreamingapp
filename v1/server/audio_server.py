@@ -1,121 +1,194 @@
-import pickle
+import argparse
+import json
+import os
 import socket
 import sqlite3
-import os
+import wave
 from hashlib import sha256
-import wave
-import wave
+from pathlib import Path
 
-# Define the server address and port
-SERVER_ADDRESS = '127.0.0.1'
-SERVER_PORT = 34
+BASE_DIR = Path(__file__).resolve().parent.parent
+MEDIA_DIR = BASE_DIR / 'media'
+DB_PATH = BASE_DIR / 'database' / 'users.db'
 
-# Function to authenticate user credentials
+DEFAULT_HOST = '127.0.0.1'
+DEFAULT_PORT = 34
+
+MAX_LINE_BYTES = 64 * 1024
+STREAM_CHUNK_FRAMES = 1024
+
+
+def send_message(client_socket, message):
+    """Send a single newline-delimited JSON control message."""
+    data = (json.dumps(message) + '\n').encode('utf-8')
+    client_socket.sendall(data)
+
+
+def read_message(rfile):
+    """Read a single newline-delimited JSON control message."""
+    line = rfile.readline(MAX_LINE_BYTES + 1)
+    if not line:
+        return None
+    if len(line) > MAX_LINE_BYTES or not line.endswith(b'\n'):
+        raise ValueError("Invalid or oversized message")
+    return json.loads(line.decode('utf-8'))
+
+
 def authenticate_user(username, password):
-    conn = sqlite3.connect('C:/v1/database/users.db')
-    cursor = conn.cursor()
-
-    # Hash the password to match the hashed password in the database
-    hashed_password = sha256(password.encode()).hexdigest()
-
-    # Check if the username and hashed password match any records in the database
-    cursor.execute('''
-        SELECT * FROM users WHERE username=? AND password=?
-    ''', (username, hashed_password))
-
-    user = cursor.fetchone()
-    conn.close()
-
-    return user is not None
-
-# Function to retrieve a list of available audio files
-def get_audio_files():
-    media_folder_path = 'C:/v1/media'
+    conn = sqlite3.connect(str(DB_PATH))
     try:
-        audio_files = os.listdir(media_folder_path)
-        print(f"Found {len(audio_files)} audio files.")  # Debugging print statement
-        return audio_files
-    except Exception as e:
+        cursor = conn.cursor()
+        hashed_password = sha256(password.encode('utf-8')).hexdigest()
+        cursor.execute(
+            'SELECT 1 FROM users WHERE username=? AND password=?',
+            (username, hashed_password),
+        )
+        return cursor.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def get_audio_files():
+    try:
+        return sorted(
+            path.name
+            for path in MEDIA_DIR.iterdir()
+            if path.is_file() and path.suffix.lower() == '.wav'
+        )
+    except OSError as e:
         print(f"An error occurred while getting audio files: {e}")
         return []
 
-# Function to handle list_files request
+
 def handle_list_files(client_socket):
-    audio_files = get_audio_files()
-    files_str = '\n'.join(audio_files)  # Convert the list of filenames into a single string
-    client_socket.send(files_str.encode())
+    files = get_audio_files()
+    print(f"Found {len(files)} audio files.")
+    send_message(client_socket, {'ok': True, 'files': files})
 
-# Function to handle WAV file streaming
-def handle_wav_file_stream(client_socket, requested_file):
-    chunk_size = 1024  # Define the chunk size
-    file_path = os.path.join('C:/v1/media', requested_file)
-    if os.path.exists(file_path):
-        print(f"Now streaming selected file {requested_file} from the client.")  # Modified print statement
-        with wave.open(file_path, 'rb') as wav_file:
-            # Send audio parameters to the client
-            audio_params = wav_file.getparams()
-            client_socket.send(pickle.dumps(audio_params))
 
-            # Send 'ready' response to the client
-            client_socket.send('ready'.encode())
+def handle_stream_file(client_socket, requested_file):
+    # Only allow files that are actually in the media folder listing
+    if requested_file not in get_audio_files():
+        print(f"File {requested_file} not found")
+        send_message(client_socket, {'ok': False, 'error': 'File not found'})
+        return
 
-            # Stream the audio file in chunks
-            chunk = wav_file.readframes(chunk_size)
-            while chunk:
-                client_socket.send(chunk)
-                print("Sent a chunk of audio data.")  # Debugging print statement
-                chunk = wav_file.readframes(chunk_size)
-    else:
-        client_socket.send("File not found".encode())
+    file_path = MEDIA_DIR / requested_file
+    try:
+        wav_file = wave.open(str(file_path), 'rb')
+    except (wave.Error, OSError) as e:
+        print(f"Could not open {requested_file}: {e}")
+        send_message(client_socket, {'ok': False, 'error': 'Could not open file'})
+        return
 
-# Create a socket
-server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    with wav_file:
+        channels = wav_file.getnchannels()
+        sample_width = wav_file.getsampwidth()
+        rate = wav_file.getframerate()
+        frames = wav_file.getnframes()
 
-# Bind the socket to the server address and port
-server_socket.bind((SERVER_ADDRESS, SERVER_PORT))
+        send_message(client_socket, {
+            'ok': True,
+            'file': requested_file,
+            'channels': channels,
+            'sample_width': sample_width,
+            'rate': rate,
+            'frames': frames,
+        })
 
-# Listen for incoming connections
-server_socket.listen(5)
+        print(f"Now streaming {requested_file} to the client.")
+        chunks_sent = 0
+        while True:
+            chunk = wav_file.readframes(STREAM_CHUNK_FRAMES)
+            if not chunk:
+                break
+            client_socket.sendall(chunk)
+            chunks_sent += 1
 
-print(f"Server listening on {SERVER_ADDRESS}:{SERVER_PORT}")
+    print(f"Finished streaming {requested_file} ({chunks_sent} chunks).")
 
-while True:
-    # Accept incoming connections
-    client_socket, client_address = server_socket.accept()
+
+def handle_client(client_socket, client_address):
     print(f"Connection from {client_address} established.")
+    rfile = client_socket.makefile('rb')
+    try:
+        login = read_message(rfile)
+        if not isinstance(login, dict):
+            return
 
-    # Receive username and password from the client
-    username = client_socket.recv(1024).decode()
-    password = client_socket.recv(1024).decode()
+        username = login.get('username')
+        password = login.get('password')
+        if not isinstance(username, str) or not isinstance(password, str):
+            send_message(client_socket, {'ok': False, 'error': 'Invalid login request'})
+            return
 
-    # Authenticate user
-    authenticated = authenticate_user(username, password)
+        if not authenticate_user(username, password):
+            print(f"Authentication failed for user '{username}'.")
+            send_message(client_socket, {'ok': False, 'error': 'Invalid username or password'})
+            return
 
-    if authenticated:
         print(f"User '{username}' authenticated.")
-        # Send authentication success message to the client
-        client_socket.send("Authentication successful".encode())
+        send_message(client_socket, {
+            'ok': True,
+            'message': 'Authentication successful',
+        })
 
         while True:
-        # Receive a request from the client
-            request = client_socket.recv(1024).decode()
-            print(f"Received request: {request}")  # Debugging print statement
+            request = read_message(rfile)
+            if request is None:
+                print(f"Client {client_address} disconnected.")
+                break
+            if not isinstance(request, dict):
+                send_message(client_socket, {'ok': False, 'error': 'Invalid request'})
+                continue
 
-            if request == 'list_files':
+            action = request.get('action')
+            if action == 'list':
                 handle_list_files(client_socket)
+            elif action == 'stream':
+                requested_file = request.get('file')
+                if not isinstance(requested_file, str):
+                    send_message(client_socket, {'ok': False, 'error': 'Invalid file name'})
+                    continue
+                handle_stream_file(client_socket, requested_file)
+            elif action == 'quit':
+                send_message(client_socket, {'ok': True})
+                print(f"User '{username}' disconnected.")
+                break
+            else:
+                send_message(client_socket, {'ok': False, 'error': 'Unknown action'})
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+        print(f"Protocol error from {client_address}: {e}")
+        try:
+            send_message(client_socket, {'ok': False, 'error': 'Invalid message'})
+        except OSError:
+            pass
+    except (ConnectionError, OSError) as e:
+        print(f"Connection with {client_address} ended: {e}")
+    finally:
+        rfile.close()
+        client_socket.close()
 
-            elif request == 'stream_file':
-                print("Received 'stream_file' request")  # Debugging print statement
 
-                # Get the requested file name from the client
-                requested_file = client_socket.recv(1024).decode()
-                print(f"Received file request for: {requested_file}")  # Debugging print statement
+def main():
+    parser = argparse.ArgumentParser(description='Audio streaming server')
+    parser.add_argument('--host', default=DEFAULT_HOST)
+    parser.add_argument('--port', type=int, default=DEFAULT_PORT)
+    args = parser.parse_args()
 
-                # Check if the requested file exists
-                file_path = os.path.join('C:/v1/media', requested_file)
-                if os.path.isfile(file_path):
-                    client_socket.send('ready'.encode())
-                    print(f"Now streaming {requested_file} from the client")
-                    handle_wav_file_stream(client_socket, requested_file)
-                else:
-                    print(f"File {requested_file} not found")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
+        if os.name != 'nt':
+            server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind((args.host, args.port))
+        server_socket.listen(5)
+        print(f"Server listening on {args.host}:{args.port}")
+        try:
+            while True:
+                client_socket, client_address = server_socket.accept()
+                handle_client(client_socket, client_address)
+        except KeyboardInterrupt:
+            print("\nServer shutting down.")
+
+
+if __name__ == '__main__':
+    main()
